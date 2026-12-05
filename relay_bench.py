@@ -1224,8 +1224,9 @@ def write_verdict(all_results, sites):
         rs = [v for _, v in rates[n]]
         if len(rs) >= 2:
             spread_ = max(rs) / min(rs) if min(rs) > 0 else 99
+            hint = "（若 cache_write 占比差异大，请核查是否 1h 缓存误报为 5m 字段，见 EDGE_CASES.md）" if spread_ >= 1.3 else ""
             per[n].append(("计费倍率稳定", OK if spread_ < 1.3 else WARN,
-                           " / ".join(f"{t} {v:.2f}" for t, v in rates[n]) + f"（最大/最小 {spread_:.2f}）"))
+                           " / ".join(f"{t} {v:.2f}" for t, v in rates[n]) + f"（最大/最小 {spread_:.2f}）" + hint))
         elif rs:
             per[n].append(("计费倍率", NA, f"每 $1 官方价扣 {rs[0]:.2f} 单位"))
     md = [f"# 中转站掺水体检结论", "",
