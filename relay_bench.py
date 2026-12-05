@@ -20,9 +20,6 @@ import random
 import re
 import statistics
 import struct
-import subprocess
-import sys
-import tempfile
 import threading
 import time
 import traceback
@@ -439,12 +436,9 @@ def t_auth(site, args):
 
 
 # =====================================================================
-# 测试 3：iq 推理题（含写代码 + 本地判题）
+# 测试 3：iq 推理与算法题（纯本地答案比对，不执行任何模型代码）
 # =====================================================================
 FMT = "\n\nEnd your reply with a final line of the form `ANSWER: <answer>`."
-CODE_Q = ("Write a Python function `min_points(intervals, k)` where intervals is a list of [l, r] closed integer intervals (l <= r) "
-          "and k >= 1. Choose a set S of distinct integers of minimum size such that every interval contains at least k elements of S. "
-          "Return |S|, or -1 if impossible. Must run in O(n log n + n*k) or better. Return only the code in one ```python block.")
 IQ = {
     "Q1": ("How many ways are there to tile a 3x12 rectangle with 1x2 dominoes?", "2131"),
     "Q2": ("What are the last 6 digits of 7^(7^7)? (7^7 = 823543). Give exactly 6 digits.", "132343"),
@@ -456,50 +450,16 @@ IQ = {
            "    r = n if n < 2 else f(n-1) + f(n-2)\n    memo[n] = r\n    return r\na = [lambda x: x*i for i in range(4)]\n"
            "print(sum(g(2) for g in a) + f(10), end=' ')\ns = 'abcdefgh'\nprint(s[::-3] + s[-2:1:-2], end=' ')\n"
            "x = [1,2,3]; y = x; x += [4]; x = x + [5]\nprint(len(y), len(x))\n```", "79 hebgec 4 5"),
-    "Q7": (CODE_Q, "CODE"),
+    "Q7": ("Given 12 closed integer intervals: [3,8], [13,15], [1,5], [10,14], [5,7], [14,18], "
+           "[2,4], [8,12], [11,13], [6,11], [12,16], [7,9]. Choose a set S of distinct integers of minimum size "
+           "such that every interval contains at least 2 elements of S. What is the minimum possible value of |S|?", "9"),
     "Q8": ("从 2026年11月21日 算起，再过 1000 天是哪一天？那天是星期几？请用格式 YYYY-MM-DD 星期X 作答。", "2029-08-17 星期五"),
     "Q9": ("In a triangle with side lengths 13, 14, 15, let O be the circumcenter and I the incenter. Compute OI^2 as a reduced fraction.", "65/64"),
     "Q10": ("How many subsets of {1, 2, ..., 20} (including the empty set) have a sum divisible by 5?", "209728"),
 }
-CODE_HARNESS = r'''
-import random, itertools, time
-def brute(iv, k):
-    if any(r-l+1 < k for l, r in iv): return -1
-    lo = min(l for l,_ in iv); hi = max(r for _,r in iv); pts = list(range(lo, hi+1))
-    for size in range(len(pts)+1):
-        for S in itertools.combinations(pts, size):
-            if all(sum(l <= p <= r for p in S) >= k for l, r in iv): return size
-random.seed(7)
-for t in range(400):
-    n = random.randint(1, 5); k = random.randint(1, 3)
-    iv = []
-    for _ in range(n):
-        l = random.randint(0, 8); iv.append([l, l + random.randint(0, 4)])
-    got = min_points([list(x) for x in iv], k); exp = brute(iv, k)
-    assert got == exp, (iv, k, got, exp)
-t = time.time(); big = [[i, i+50] for i in range(0, 200000, 7)]; min_points(big, 10)
-assert time.time() - t < 5, "too slow"
-print("PASS")
-'''
-
-
-def grade_code(txt):
-    m = re.search(r"```python\n(.*?)```", txt, re.S)
-    if not m:
-        return False, "没有代码块"
-    with tempfile.TemporaryDirectory() as d:   # 模型生成的代码在独立临时目录、隔离模式下运行
-        p = os.path.join(d, "solution_test.py")
-        open(p, "w").write(m.group(1) + "\n" + CODE_HARNESS)
-        try:
-            r = subprocess.run([sys.executable, "-I", p], capture_output=True, text=True, timeout=60, cwd=d)
-            return "PASS" in r.stdout, (r.stdout + r.stderr)[-200:]
-        except subprocess.TimeoutExpired:
-            return False, "超时"
 
 
 def grade_iq(q, txt):
-    if q == "Q7":
-        return grade_code(txt)
     m = re.findall(r"ANSWER:\s*(.+)", txt)
     got = m[-1].strip().strip("`*").strip() if m else ""
     if q == "Q5":
@@ -514,7 +474,7 @@ def t_iq(site, args):
 
     def one(q):
         r = call(site, dict(max_tokens=32000, output_config={"effort": args.effort},
-                            messages=[{"role": "user", "content": IQ[q][0] + ("" if q == "Q7" else FMT)}]))
+                            messages=[{"role": "user", "content": IQ[q][0] + FMT}]))
         ok, got = grade_iq(q, text_of(r)) if r["ok"] else (False, r["error"])
         r["correct"], r["got"] = ok, got
         return q, r
@@ -984,7 +944,7 @@ def t_trunc(site, args):
 TESTS = {
     "probe": (t_probe, 0.001, "基础探测：模型列表、最小请求、注入开销、响应头、count_tokens、用量接口"),
     "auth": (t_auth, 0.05, "真实性/满血：系统提示词探测、知识截止、分词器指纹、thinking 签名、工具、结构化输出、图片"),
-    "iq": (t_iq, 0.25, "10 道有标准答案的推理题（含写代码本地判题）"),
+    "iq": (t_iq, 0.25, "10 道有标准答案的推理与算法题（纯本地比对，不执行模型代码）"),
     "effort": (t_effort, 0.15, "effort 参数是否生效（low/medium/high/max/不传 的思考量）"),
     "speed": (t_speed, 0.15, "首字延迟、生成速度、并发"),
     "longout": (t_longout, 0.65, "长输出完整性 + 输入 token 虚增检测"),
