@@ -24,6 +24,7 @@ import threading
 import time
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -33,6 +34,10 @@ CFG = {}
 RUN_NONCE = ""          # 每次运行唯一，写进缓存类测试的文本，避免命中上一次运行留下的缓存
 OUTDIR = ""
 PRINT_LOCK = threading.Lock()
+MAX_JSON_BYTES = 10 * 1024 * 1024      # 单次 JSON 响应体上限（10 MiB）
+MAX_STREAM_BYTES = 50 * 1024 * 1024    # 单次 SSE 流响应上限（50 MiB）
+MAX_ERR_BYTES = 4096                   # 错误响应读取上限
+SECRET_KEYS = []                       # 运行期已加载的 API key，用于日志/报告脱敏
 
 
 def log(*a):
@@ -54,10 +59,18 @@ class Site:
     def __init__(self, d, cfg):
         self.name = d["name"]
         self.base = d["base_url"].rstrip("/")
+        parsed = urllib.parse.urlparse(self.base)
+        if parsed.scheme not in ("https", "http") or not parsed.netloc:
+            raise SystemExit(f"[配置错误] 站点 {self.name} 的 base_url 无效：{self.base}")
+        if parsed.scheme == "http" and parsed.hostname not in ("localhost", "127.0.0.1", "::1") and not d.get("allow_insecure_http"):
+            raise SystemExit(f"[安全错误] 站点 {self.name} 使用了明文 http://（{self.base}），会暴露 API key。"
+                             f"请改用 https://，或如确需内网明文测试请在该站点配置中显式设置 \"allow_insecure_http\": true")
         key = d.get("api_key") or os.environ.get(d.get("api_key_env", "") or "", "")
         if not key or "在这里填" in key:
             raise SystemExit(f"[配置错误] 站点 {self.name} 没有可用的 api_key（检查 config.json 或环境变量 {d.get('api_key_env')}）")
         self.key = key
+        if len(key) >= 8 and key not in SECRET_KEYS:
+            SECRET_KEYS.append(key)
         self.model = d.get("model", cfg.get("model", "claude-opus-5-5"))
         self.balance_path = d.get("balance_path", cfg.get("balance_path", "/v1/dashboard/billing/usage"))
         self.balance_divisor = d.get("balance_divisor", cfg.get("balance_divisor", 100))
@@ -68,7 +81,8 @@ class Site:
 def load_config(path, only):
     if not os.path.exists(path):
         raise SystemExit(f"找不到配置文件 {path}。请先复制 config.example.json 为 config.json 并填写。")
-    cfg = json.load(open(path, encoding="utf-8"))
+    with open(path, encoding="utf-8") as f:
+        cfg = json.load(f)
     cfg.setdefault("price_per_mtok", DEFAULT_PRICE)
     cfg.setdefault("budget_usd_per_site", 15)
     cfg.setdefault("settle_seconds", 8)
@@ -104,6 +118,42 @@ UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36")
 
 
+class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """禁止跨域重定向或 HTTPS→HTTP 降级重定向，防止 API key 泄露。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old = urllib.parse.urlparse(req.full_url)
+        new = urllib.parse.urlparse(urllib.parse.urljoin(req.full_url, newurl))
+        if (old.scheme, old.hostname, old.port) != (new.scheme, new.hostname, new.port):
+            raise urllib.error.HTTPError(
+                req.full_url, code,
+                f"Blocked cross-origin or scheme-changing redirect to {new.scheme}://{new.netloc}",
+                headers, fp,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+HTTP_OPENER = urllib.request.build_opener(SafeRedirectHandler())
+
+
+def redact_secrets(text):
+    """对错误响应、响应头中的 API key 进行脱敏。"""
+    s = str(text)
+    for k in SECRET_KEYS:
+        if k in s:
+            s = s.replace(k, "[REDACTED_KEY]")
+    s = re.sub(r"\bsk-[A-Za-z0-9_-]{12,}\b", "[REDACTED_KEY]", s)
+    return s
+
+
+def md_escape(text):
+    """转义不可信文本，防止在 Markdown 报告中注入 HTML 或外链图片。"""
+    s = redact_secrets(text)
+    s = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    s = s.replace("|", "/").replace("![", "\\![").replace("](", "]\\(")
+    return s
+
+
 def headers_for(site):
     return {"x-api-key": site.key, "Authorization": "Bearer " + site.key,
             "anthropic-version": "2023-06-01", "content-type": "application/json",
@@ -114,18 +164,25 @@ def http_json(site, method, path, body=None, timeout=60):
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(site.base + path, data=data, method=method, headers=headers_for(site))
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, json.loads(r.read() or b"{}"), dict(r.headers)
+        with HTTP_OPENER.open(req, timeout=timeout) as r:
+            raw = r.read(MAX_JSON_BYTES + 1)
+            if len(raw) > MAX_JSON_BYTES:
+                return None, {"_raw": f"Response exceeded {MAX_JSON_BYTES} bytes limit"}, {}
+            hdrs = {k: redact_secrets(v) for k, v in r.headers.items()}
+            return r.status, json.loads(raw or b"{}"), hdrs
     except urllib.error.HTTPError as e:
-        return e.code, {"_raw": e.read().decode("utf-8", "replace")[:500]}, dict(e.headers or {})
+        raw = redact_secrets(e.read(MAX_ERR_BYTES).decode("utf-8", "replace"))[:500]
+        hdrs = {k: redact_secrets(v) for k, v in (e.headers or {}).items()}
+        return e.code, {"_raw": raw}, hdrs
     except Exception as e:
-        return None, {"_raw": repr(e)}, {}
+        return None, {"_raw": redact_secrets(repr(e))}, {}
 
 
 def call(site, body, timeout=900):
     """流式调用 /v1/messages，重建完整 content blocks，记录首字时间、usage、响应头。"""
-    if site.spent >= CFG["budget_usd_per_site"]:
-        raise BudgetExceeded(f"{site.name} 本次运行官方价累计 ${site.spent:.2f}，已达预算上限 ${CFG['budget_usd_per_site']}")
+    with site.lock:
+        if site.spent >= CFG["budget_usd_per_site"]:
+            raise BudgetExceeded(f"{site.name} 本次运行官方价累计 ${site.spent:.2f}，已达预算上限 ${CFG['budget_usd_per_site']}")
     body = dict(body)
     body.setdefault("model", site.model)
     body["stream"] = True
@@ -135,50 +192,57 @@ def call(site, body, timeout=900):
     res = dict(site=site.name, ok=False, ttft=None, ttft_text=None, total=None, usage={}, blocks=[],
                stop_reason=None, error=None, status=None, model=None, id=None, headers={})
     try:
-        resp = urllib.request.urlopen(req, timeout=timeout)
-        res["status"] = resp.status
-        res["headers"] = {k.lower(): v for k, v in resp.headers.items()}
-        blocks, usage = {}, {}
-        for raw in resp:
-            line = raw.decode("utf-8", "replace").rstrip("\n")
-            if not line.startswith("data:"):
-                continue
-            try:
-                d = json.loads(line[5:].strip())
-            except ValueError:
-                continue
-            typ = d.get("type")
-            now = time.time() - t0
-            if typ == "message_start":
-                m = d["message"]
-                res["model"], res["id"] = m.get("model"), m.get("id")
-                usage.update(m.get("usage") or {})
-            elif typ == "content_block_start":
-                b = dict(d["content_block"])
-                blocks[d["index"]] = b
-                if b["type"] == "tool_use":
-                    b["_json"] = ""
-            elif typ == "content_block_delta":
-                if res["ttft"] is None:
-                    res["ttft"] = now
-                dl, b = d["delta"], blocks[d["index"]]
-                if dl["type"] == "text_delta":
-                    if res["ttft_text"] is None:
-                        res["ttft_text"] = now
-                    b["text"] = b.get("text", "") + dl["text"]
-                elif dl["type"] == "thinking_delta":
-                    b["thinking"] = b.get("thinking", "") + dl["thinking"]
-                elif dl["type"] == "signature_delta":
-                    b["signature"] = b.get("signature", "") + dl["signature"]
-                elif dl["type"] == "input_json_delta":
-                    b["_json"] += dl["partial_json"]
-            elif typ == "message_delta":
-                res["stop_reason"] = d["delta"].get("stop_reason")
-                for k, v in (d.get("usage") or {}).items():
-                    if v is not None:
-                        usage[k] = v
-            elif typ == "error":
-                res["error"] = json.dumps(d.get("error"), ensure_ascii=False)
+        with HTTP_OPENER.open(req, timeout=timeout) as resp:
+            res["status"] = resp.status
+            res["headers"] = {k.lower(): redact_secrets(v) for k, v in resp.headers.items()}
+            blocks, usage, total_bytes = {}, {}, 0
+            for raw in resp:
+                if time.time() - t0 > timeout:
+                    res["error"] = f"Total stream timeout ({timeout}s) exceeded"
+                    break
+                total_bytes += len(raw)
+                if total_bytes > MAX_STREAM_BYTES:
+                    res["error"] = f"Response exceeded {MAX_STREAM_BYTES} bytes limit"
+                    break
+                line = raw.decode("utf-8", "replace").rstrip("\n")
+                if not line.startswith("data:"):
+                    continue
+                try:
+                    d = json.loads(line[5:].strip())
+                except ValueError:
+                    continue
+                typ = d.get("type")
+                now = time.time() - t0
+                if typ == "message_start":
+                    m = d["message"]
+                    res["model"], res["id"] = m.get("model"), m.get("id")
+                    usage.update(m.get("usage") or {})
+                elif typ == "content_block_start":
+                    b = dict(d["content_block"])
+                    blocks[d["index"]] = b
+                    if b["type"] == "tool_use":
+                        b["_json"] = ""
+                elif typ == "content_block_delta":
+                    if res["ttft"] is None:
+                        res["ttft"] = now
+                    dl, b = d["delta"], blocks[d["index"]]
+                    if dl["type"] == "text_delta":
+                        if res["ttft_text"] is None:
+                            res["ttft_text"] = now
+                        b["text"] = b.get("text", "") + dl["text"]
+                    elif dl["type"] == "thinking_delta":
+                        b["thinking"] = b.get("thinking", "") + dl["thinking"]
+                    elif dl["type"] == "signature_delta":
+                        b["signature"] = b.get("signature", "") + dl["signature"]
+                    elif dl["type"] == "input_json_delta":
+                        b["_json"] += dl["partial_json"]
+                elif typ == "message_delta":
+                    res["stop_reason"] = d["delta"].get("stop_reason")
+                    for k, v in (d.get("usage") or {}).items():
+                        if v is not None:
+                            usage[k] = v
+                elif typ == "error":
+                    res["error"] = redact_secrets(json.dumps(d.get("error"), ensure_ascii=False))
         out = []
         for i in sorted(blocks):
             b = blocks[i]
@@ -191,9 +255,9 @@ def call(site, body, timeout=900):
         res.update(blocks=out, usage=usage, ok=res["error"] is None)
     except urllib.error.HTTPError as e:
         res["status"] = e.code
-        res["error"] = e.read().decode("utf-8", "replace")[:800]
+        res["error"] = redact_secrets(e.read(MAX_ERR_BYTES).decode("utf-8", "replace"))[:800]
     except Exception as e:
-        res["error"] = repr(e)
+        res["error"] = redact_secrets(repr(e))
     res["total"] = time.time() - t0
     res["cost_official"] = official_cost(res["usage"])
     res["thinking_tokens"] = (res["usage"].get("output_tokens_details") or {}).get("thinking_tokens")
@@ -934,7 +998,8 @@ def t_trunc(site, args):
         s[f"{name}: {g['chapters']} 章 / 计费 ctx {g['ctx']:,}"] = verdict
         if g["absent"]:
             s[f"{name}: 实际可见比例"] = f"约 {g['visible']:.0%}（按完整可见章节估算），被删内容照样计费"
-        notes.append(f"{name} 模型原话:\n```\n{g['answer'][:1500]}\n```")
+        safe_ans = redact_secrets(g["answer"][:1500]).replace("```", "` ` `")
+        notes.append(f"{name} 模型原话:\n```\n{safe_ans}\n```")
     return dict(summary=s, notes=notes, detail=[dict(name=n_, result=r, grade=g) for n_, r, g in runs])
 
 
@@ -959,6 +1024,15 @@ HEAVY = ["longconv", "boundary", "trunc"]
 CHECK = ["probe", "auth", "iq", "cache", "cachebill", "trunc"]   # 掺水体检：最便宜的决定性组合（trunc 自动带对照）
 
 
+def write_private(path, content, mode="w"):
+    with open(path, mode, encoding="utf-8") as f:
+        f.write(content)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
 def render(name, results, sites):
     names = [s.name for s in sites]
     keys = []
@@ -966,9 +1040,9 @@ def render(name, results, sites):
         for k in (results[n]["data"].get("summary") or {}):
             if k not in keys:
                 keys.append(k)
-    md = [f"\n## {name} — {TESTS[name][2]}\n", "| 指标 | " + " | ".join(names) + " |", "|---" * (len(names) + 1) + "|"]
+    md = [f"\n## {name} — {TESTS[name][2]}\n", "| 指标 | " + " | ".join(md_escape(n) for n in names) + " |", "|---" * (len(names) + 1) + "|"]
     for k in keys:
-        md.append(f"| {k} | " + " | ".join(str(results[n]["data"].get("summary", {}).get(k, "-")).replace("|", "/") for n in names) + " |")
+        md.append(f"| {md_escape(k)} | " + " | ".join(md_escape(results[n]["data"].get("summary", {}).get(k, "-")) for n in names) + " |")
     md.append("| 官方价折算(USD) | " + " | ".join(f"${results[n]['official']:.3f}" for n in names) + " |")
     md.append("| 实际扣费(额度单位) | " + " | ".join(
         (f"{results[n]['charged']:.3f}" if results[n]["charged"] is not None else "无法读取") for n in names) + " |")
@@ -979,10 +1053,14 @@ def render(name, results, sites):
         r = results[n]
         extra = list(r["data"].get("notes") or [])
         if r["error"]:
-            extra.insert(0, "⚠ 测试中断: " + r["error"])
+            extra.insert(0, "⚠ 测试中断: " + redact_secrets(r["error"]))
         if extra:
-            md.append(f"\n<details><summary>{n} 明细</summary>\n")
-            md += [f"- {x}" if not x.startswith(("```", "\n")) and "\n```" not in x else x for x in extra]
+            md.append(f"\n<details><summary>{md_escape(n)} 明细</summary>\n")
+            for x in extra:
+                if x.startswith(("```", "\n")) or "\n```" in x:
+                    md.append(redact_secrets(x))
+                else:
+                    md.append(f"- {md_escape(x)}")
             md.append("\n</details>")
     return "\n".join(md)
 
@@ -999,7 +1077,7 @@ def run_test(name, sites, args):
         except BudgetExceeded as e:
             data, err = {"summary": {}}, str(e)
         except Exception as e:
-            data, err = {"summary": {}}, repr(e)
+            data, err = {"summary": {}}, redact_secrets(repr(e))
             traceback.print_exc()
         time.sleep(CFG["settle_seconds"])          # 等中转站结算（new-api 会先预扣再结算）
         b1 = balance(site)
@@ -1010,11 +1088,10 @@ def run_test(name, sites, args):
     ths = [threading.Thread(target=one, args=(s,)) for s in sites]
     [t.start() for t in ths]
     [t.join() for t in ths]
-    with open(os.path.join(OUTDIR, f"{name}.json"), "w", encoding="utf-8") as f:
-        json.dump({k: dict(v, data=v["data"]) for k, v in results.items()}, f, ensure_ascii=False, indent=1, default=str)
+    jpath = os.path.join(OUTDIR, f"{name}.json")
+    write_private(jpath, json.dumps({k: dict(v, data=v["data"]) for k, v in results.items()}, ensure_ascii=False, indent=1, default=str))
     md = render(name, results, sites)
-    with open(os.path.join(OUTDIR, "summary.md"), "a", encoding="utf-8") as f:
-        f.write(md + "\n")
+    write_private(os.path.join(OUTDIR, "summary.md"), md + "\n", mode="a")
     log(md)
     return results
 
@@ -1159,13 +1236,13 @@ def write_verdict(all_results, sites):
         for k, _, _ in per[n]:
             if k not in keys:
                 keys.append(k)
-    md += ["| 检查项 | " + " | ".join(names) + " |", "|---" * (len(names) + 1) + "|"]
+    md += ["| 检查项 | " + " | ".join(md_escape(n) for n in names) + " |", "|---" * (len(names) + 1) + "|"]
     for k in keys:
         cells = []
         for n in names:
             hit = [(lv, note) for kk, lv, note in per[n] if kk == k]
-            cells.append(f"{hit[0][0]} {hit[0][1]}".replace("|", "/") if hit else "-")
-        md.append(f"| {k} | " + " | ".join(cells) + " |")
+            cells.append(md_escape(f"{hit[0][0]} {hit[0][1]}") if hit else "-")
+        md.append(f"| {md_escape(k)} | " + " | ".join(cells) + " |")
     md.append("")
     for n in names:
         bad = sum(1 for _, lv, _ in per[n] if lv == BAD)
@@ -1174,14 +1251,13 @@ def write_verdict(all_results, sites):
         judged = len(per[n]) - na
         # 全跳过的时候别说“全部通过”：没有证据，不等于没问题。
         if judged <= 0:
-            md.append(f"- **{n}**：{na} 项没有结论（跳过）")
+            md.append(f"- **{md_escape(n)}**：{na} 项没有结论（跳过）")
         else:
             tail = f"；另有 {na} 项跳过" if na else ""
-            md.append(f"- **{n}**：" + ("全部通过" if not bad and not warn else f"{bad} 项实锤异常，{warn} 项可疑") + tail)
+            md.append(f"- **{md_escape(n)}**：" + ("全部通过" if not bad and not warn else f"{bad} 项实锤异常，{warn} 项可疑") + tail)
     md += ["", "> 说明：usage/model 字段都能被中转站改写，所以结论以模型行为（推理、召回、能否看见内容）为准，账单只作辅助。"]
     p = os.path.join(OUTDIR, "verdict.md")
-    with open(p, "w", encoding="utf-8") as f:
-        f.write("\n".join(md) + "\n")
+    write_private(p, "\n".join(md) + "\n")
     log("\n" + "\n".join(md))
     return p
 
@@ -1227,7 +1303,11 @@ def main():
     CFG["_threshold"] = args.threshold
     RUN_NONCE = os.urandom(4).hex()
     OUTDIR = args.out or os.path.join(HERE, "results", datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
-    os.makedirs(OUTDIR, exist_ok=True)
+    os.makedirs(OUTDIR, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(OUTDIR, 0o700)
+    except OSError:
+        pass
 
     scale = args.chapter_words / 8000 * args.threshold / 200000
     est = sum(TESTS[t][1] * (scale if t in HEAVY else 1) for t in tests) + (0.8 * scale if "trunc" in tests and args.control else 0)
@@ -1236,9 +1316,9 @@ def main():
     if est > 1 and not args.yes:
         if input("费用较高，继续吗？[y/N] ").strip().lower() != "y":
             raise SystemExit("已取消")
-    with open(os.path.join(OUTDIR, "summary.md"), "w", encoding="utf-8") as f:
-        f.write(f"# 中转站评测结果\n\n- 时间：{datetime.datetime.now():%Y-%m-%d %H:%M:%S}\n- 站点：{', '.join(f'{s.name}（{s.model}）' for s in sites)}"
-                f"\n- 测试：{', '.join(tests)}\n- 运行标识：{RUN_NONCE}\n")
+    write_private(os.path.join(OUTDIR, "summary.md"),
+                  f"# 中转站评测结果\n\n- 时间：{datetime.datetime.now():%Y-%m-%d %H:%M:%S}\n- 站点：{', '.join(f'{md_escape(s.name)}（{md_escape(s.model)}）' for s in sites)}"
+                  f"\n- 测试：{', '.join(tests)}\n- 运行标识：{RUN_NONCE}\n")
     all_results = {}
     for t in tests:
         all_results[t] = run_test(t, sites, args)

@@ -78,7 +78,7 @@ python3 relay_bench.py all --heavy      # 6. 需要时再加长上下文三项�
 | `price_per_mtok` | 官方价（美元 / 百万 token），用来折算“官方价”和“计费倍率”。官方调价后要同步修改 | Opus 5.5 官方价 |
 | `sites[]` | 站点列表：`name`（自定义名称）、`base_url`（不带 `/v1`）、`api_key` 或 `api_key_env`（从环境变量读取 key） | — |
 
-**关于 key 的安全**：推荐用 `api_key_env`，例如 `export RELAY_B_KEY=sk-...`，这样 key 不会落盘。`config.json` 已写进 `.gitignore`。分享这个文件夹之前，请确认 `config.json` 不在里面。
+**关于 key 的安全**：推荐用 `api_key_env`，例如 `export RELAY_B_KEY=sk-...`，这样 key 不会落盘。`config.json` 已写进 `.gitignore`。脚本默认要求 `base_url` 使用 `https://`（本地 `localhost` 除外；如需内网明文测试，可在站点配置中显式设置 `"allow_insecure_http": true`），并禁止跨域/降级 HTTP 重定向，同时会对结果文件中的 API key 做脱敏处理并以 `0600`/`0700` 权限保存。分享文件夹之前，仍请确认 `config.json` 不在里面并检查报告明细。
 
 ---
 
