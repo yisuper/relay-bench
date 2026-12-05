@@ -22,6 +22,8 @@ relay-bench/
 ├── relay_bench.py         # 主脚本（只依赖 Python 标准库，不用 pip 安装任何东西）
 ├── config.example.json    # 配置模板
 ├── README.md              # 本文件
+├── EDGE_CASES.md          # 评测边界情况与误判排查指南（持续补充）
+├── AGENTS.md              # 供 AI Agent 参考的评测复核与安全约定
 ├── .gitignore             # 忽略 config.json 和 results/，防止 key 和结果被误提交
 └── results/               # 运行后自动生成，每次运行一个带时间戳的子目录
 ```
@@ -281,7 +283,7 @@ python3 relay_bench.py longconv --turns 10 --pause 0                 # 短一点
 
 **判读**：
 - 各项测试的倍率应该基本稳定。
-- 某一项明显偏高，说明这类请求被多收了钱，比如 usage 虚增或缓存价不对。
+- 某一项明显偏高，说明这类请求被多收了钱，比如 usage 虚增、缓存价不对，或上游把 1h 缓存写进了 `ephemeral_5m_input_tokens` 字段（排查方法见 [EDGE_CASES.md](./EDGE_CASES.md)）。
 - 前一两项偶尔偏低或偏高，可能是结算延迟，看后面几项即可。
 
 **注意**：usage 是由中转站转发的，**它可以伪造**。所以“倍率稳定”只说明它按自己报的 usage 计费，不代表 usage 本身是真的。要核实真假，得靠行为测试：分词器指纹、召回、截断检测。
